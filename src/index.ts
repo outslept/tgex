@@ -38,9 +38,9 @@ export type {
   UnixTimestampString,
   UserProfilePhoto,
   WebSession,
-} from "./types.js";
-
+} from "./types.ts";
 export {
+  type ExportedMediaPath,
   type ExportInput,
   type ParsedPeerId,
   type ResolveOptions,
@@ -54,8 +54,7 @@ export {
   parsePeerId,
   resolveChats,
   resolveMessages,
-} from "./utils.js";
-
+} from "./utils.ts";
 export {
   type ActivitySlot,
   type AnalyzeOptions,
@@ -64,4 +63,4 @@ export {
   type UserStats,
   analyzeExport,
   createMediaCounts,
-} from "./stats.js";
+} from "./stats.ts";

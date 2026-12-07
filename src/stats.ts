@@ -1,20 +1,13 @@
-import type {
-  TelegramChat,
-  TelegramFullExport,
-  TelegramMessage,
-  TelegramRegularMessage,
-} from "./types.ts";
-import { type ExportInput, type ResolveOptions, isSingleChatExport } from "./utils.js";
+import type { NormalizedMediaKind, TelegramRegularMessage } from "./types.ts";
+import {
+  type ExportInput,
+  type ResolveOptions,
+  getMediaKind,
+  resolveMessageBatches,
+} from "./utils.ts";
 
-export interface MediaCounts {
-  photo: number;
-  video_message: number;
-  video_file: number;
-  animation: number;
-  voice_message: number;
-  audio_file: number;
-  sticker: number;
-}
+/** Number of messages per media kind. */
+export type MediaCounts = { [Kind in NormalizedMediaKind]: number };
 
 export function createMediaCounts(): MediaCounts {
   return {
@@ -30,20 +23,12 @@ export function createMediaCounts(): MediaCounts {
 
 export interface UserStats {
   id: string;
+  /** Name from the last processed message that had one. */
   name: string;
   messages: number;
+  /** Fraction of all counted messages, from 0 to 1. */
   share: number;
   media: MediaCounts;
-}
-
-function createUserStats(id: string, name: string): UserStats {
-  return {
-    id,
-    name,
-    messages: 0,
-    share: 0,
-    media: createMediaCounts(),
-  };
 }
 
 export interface ActivitySlot {
@@ -55,204 +40,153 @@ export interface ActivitySlot {
 }
 
 export interface ExportStats {
+  /** Counted messages: regular messages with a `from_id` that pass the filter. */
   totalMessages: number;
+  /** Per-user statistics keyed by `from_id`. */
   users: Map<string, UserStats>;
   mediaTotals: MediaCounts;
   /**
    * Contiguous 168-element array (7 days * 24 hours).
-   * Index = `dayOfWeek * 24 + hour`.
+   * Index = `dayOfWeek * 24 + hour`. Messages with an unusable `date_unixtime` are counted
+   * in `totalMessages` but not here, so the sum can be smaller.
    */
   activitySlots: Uint32Array;
+  /** The busiest slot (the earliest one on ties), or `null` if there is no activity. */
   peakSlot: ActivitySlot | null;
 }
 
 export interface AnalyzeOptions extends ResolveOptions {
+  /** Only messages for which this returns `true` are counted. */
   filter?: ((message: TelegramRegularMessage) => boolean) | undefined;
+  /**
+   * Fixed UTC offset in minutes (an integer from -1440 to 1440, no DST) used for
+   * `activitySlots`. When omitted, the local time zone of the running machine is used, so
+   * results depend on where the code runs.
+   */
+  utcOffsetMinutes?: number | undefined;
 }
 
-interface AnalyzerState {
-  totalMessages: number;
-  users: Map<string, UserStats>;
-  mediaTotals: MediaCounts;
-  activitySlots: Uint32Array;
-  sharedDate: Date;
-  cachedQuarterHourBucket: number;
-  cachedSlotIndex: number;
-  filter: ((message: TelegramRegularMessage) => boolean) | undefined;
+const HOURS_PER_DAY = 24;
+const SLOT_COUNT = 7 * HOURS_PER_DAY;
+const SECONDS_PER_HOUR = 3600;
+const SECONDS_PER_DAY = 86_400;
+const MS_PER_SECOND = 1000;
+const MAX_OFFSET_MINUTES = 1440;
+// 1970-01-01 was a Thursday (Sunday = 0).
+const EPOCH_DAY_OF_WEEK = 4;
+
+function createUserStats(id: string, name: string): UserStats {
+  return { id, name, messages: 0, share: 0, media: createMediaCounts() };
 }
 
-function incrementMedia(
+function toOffsetSeconds(minutes: number | undefined): number | undefined {
+  if (minutes === undefined) return undefined;
+  if (!Number.isInteger(minutes) || Math.abs(minutes) > MAX_OFFSET_MINUTES) {
+    throw new RangeError(
+      `utcOffsetMinutes must be an integer between -${MAX_OFFSET_MINUTES} and ${MAX_OFFSET_MINUTES}, got ${String(minutes)}`,
+    );
+  }
+  return minutes * 60;
+}
+
+function countMedia(
+  message: TelegramRegularMessage,
   userMedia: MediaCounts,
-  totalMedia: MediaCounts,
-  m: TelegramRegularMessage,
+  totals: MediaCounts,
 ): void {
-  if (m.photo !== undefined) {
-    userMedia.photo++;
-    totalMedia.photo++;
-    return;
-  }
-  const mediaType = m.media_type;
-  if (mediaType === undefined) return;
-
-  switch (mediaType) {
-    case "sticker":
-      userMedia.sticker++;
-      totalMedia.sticker++;
-      break;
-    case "video_message":
-      userMedia.video_message++;
-      totalMedia.video_message++;
-      break;
-    case "video_file":
-      userMedia.video_file++;
-      totalMedia.video_file++;
-      break;
-    case "animation":
-      userMedia.animation++;
-      totalMedia.animation++;
-      break;
-    case "voice_message":
-      userMedia.voice_message++;
-      totalMedia.voice_message++;
-      break;
-    case "audio_file":
-      userMedia.audio_file++;
-      totalMedia.audio_file++;
-      break;
-  }
+  const kind = getMediaKind(message);
+  // `media_type` comes from JSON: ignore kinds this version does not know about.
+  if (kind === undefined || !Object.hasOwn(totals, kind)) return;
+  userMedia[kind]++;
+  totals[kind]++;
 }
 
-function processMessageBatch(messages: readonly TelegramMessage[], state: AnalyzerState): void {
-  const { users, mediaTotals, activitySlots, sharedDate, filter } = state;
-
-  let totalMessages = state.totalMessages;
-  let cachedBucket = state.cachedQuarterHourBucket;
-  let cachedSlotIdx = state.cachedSlotIndex;
-
-  for (let i = 0, len = messages.length; i < len; i++) {
-    const m = messages[i];
-    if (m === undefined || m.type !== "message") continue;
-    const fromId = m.from_id;
-    if (!fromId) continue;
-    if (filter !== undefined && !filter(m)) continue;
-
-    totalMessages++;
-
-    let user = users.get(fromId);
-    if (user === undefined) {
-      user = createUserStats(fromId, m.from || "");
-      users.set(fromId, user);
-    } else if (m.from) {
-      user.name = m.from;
-    }
-    user.messages++;
-
-    incrementMedia(user.media, mediaTotals, m);
-
-    const unixSec = +m.date_unixtime;
-    const bucket = (unixSec / 900) | 0;
-    if (bucket !== cachedBucket) {
-      cachedBucket = bucket;
-      sharedDate.setTime(unixSec * 1000);
-      cachedSlotIdx = sharedDate.getDay() * 24 + sharedDate.getHours();
-    }
-    activitySlots[cachedSlotIdx] = (activitySlots[cachedSlotIdx] ?? 0) + 1;
+function activitySlot(
+  unixSec: number,
+  offsetSec: number | undefined,
+  scratch: Date,
+): number | undefined {
+  if (!Number.isSafeInteger(unixSec)) return undefined;
+  if (offsetSec === undefined) {
+    scratch.setTime(unixSec * MS_PER_SECOND);
+    const dayOfWeek = scratch.getDay();
+    return Number.isNaN(dayOfWeek) ? undefined : dayOfWeek * HOURS_PER_DAY + scratch.getHours();
   }
-
-  state.totalMessages = totalMessages;
-  state.cachedQuarterHourBucket = cachedBucket;
-  state.cachedSlotIndex = cachedSlotIdx;
+  const shifted = unixSec + offsetSec;
+  const days = Math.floor(shifted / SECONDS_PER_DAY);
+  const secondOfDay = shifted - days * SECONDS_PER_DAY;
+  const dayOfWeek = (((days + EPOCH_DAY_OF_WEEK) % 7) + 7) % 7;
+  return dayOfWeek * HOURS_PER_DAY + Math.floor(secondOfDay / SECONDS_PER_HOUR);
 }
 
 /**
- * Analyzes messages from any Telegram export structure (Full Export, Single Chat,
- * Chat[], or Message[]) with zero per-message allocations in the hot path.
+ * Computes message, media and activity statistics for any Telegram export structure
+ * (full export, single chat, chat array or message array) without copying messages.
+ *
+ * @throws {RangeError} If `options.utcOffsetMinutes` is not an integer within ±1440.
  */
 export function analyzeExport(input: ExportInput, options?: AnalyzeOptions): ExportStats {
-  const state: AnalyzerState = {
-    totalMessages: 0,
-    users: new Map<string, UserStats>(),
-    mediaTotals: createMediaCounts(),
-    activitySlots: new Uint32Array(168),
-    sharedDate: new Date(0),
-    cachedQuarterHourBucket: -1,
-    cachedSlotIndex: 0,
-    filter: options?.filter,
-  };
+  const filter = options?.filter;
+  const offsetSec = toOffsetSeconds(options?.utcOffsetMinutes);
+  const users = new Map<string, UserStats>();
+  const mediaTotals = createMediaCounts();
+  const activitySlots = new Uint32Array(SLOT_COUNT);
+  const scratch = new Date(0);
+  let totalMessages = 0;
 
-  if (isSingleChatExport(input)) {
-    processMessageBatch(input.messages, state);
-  } else if (Array.isArray(input)) {
-    const first = input[0];
-    if (first !== undefined) {
-      if ("messages" in first) {
-        const chats = input as readonly TelegramChat[];
-        for (let i = 0, len = chats.length; i < len; i++) {
-          const chat = chats[i];
-          if (chat !== undefined) {
-            processMessageBatch(chat.messages, state);
-          }
-        }
-      } else {
-        processMessageBatch(input as readonly TelegramMessage[], state);
+  for (const batch of resolveMessageBatches(input, options)) {
+    for (const message of batch) {
+      if (message.type !== "message") continue;
+      const fromId = message.from_id;
+      if (!fromId) continue;
+      if (filter !== undefined && !filter(message)) continue;
+
+      totalMessages++;
+
+      let user = users.get(fromId);
+      if (user === undefined) {
+        user = createUserStats(fromId, message.from ?? "");
+        users.set(fromId, user);
+      } else if (message.from) {
+        user.name = message.from;
       }
-    }
-  } else {
-    const full = input as TelegramFullExport;
-    const chats = full.chats?.list;
-    if (chats !== undefined) {
-      for (let i = 0, len = chats.length; i < len; i++) {
-        const chat = chats[i];
-        if (chat !== undefined) {
-          processMessageBatch(chat.messages, state);
-        }
-      }
-    }
-    if (options?.includeLeftChats ?? true) {
-      const leftChats = full.left_chats?.list;
-      if (leftChats !== undefined) {
-        for (let i = 0, len = leftChats.length; i < len; i++) {
-          const chat = leftChats[i];
-          if (chat !== undefined) {
-            processMessageBatch(chat.messages, state);
-          }
-        }
+      user.messages++;
+      countMedia(message, user.media, mediaTotals);
+
+      const slot = activitySlot(Number.parseInt(message.date_unixtime, 10), offsetSec, scratch);
+      if (slot !== undefined) {
+        activitySlots[slot] = (activitySlots[slot] ?? 0) + 1;
       }
     }
   }
 
-  const total = state.totalMessages;
-  if (total > 0) {
-    for (const user of state.users.values()) {
-      user.share = user.messages / total;
+  if (totalMessages > 0) {
+    for (const user of users.values()) {
+      user.share = user.messages / totalMessages;
     }
   }
 
-  const slots = state.activitySlots;
-  let peakCount = 0;
   let peakIndex = -1;
-  for (let i = 0; i < 168; i++) {
-    const count = slots[i];
-    if (count !== undefined && count > peakCount) {
+  let peakCount = 0;
+  for (const [index, count] of activitySlots.entries()) {
+    if (count > peakCount) {
+      peakIndex = index;
       peakCount = count;
-      peakIndex = i;
     }
   }
-
-  const peakSlot: ActivitySlot | null =
-    peakIndex !== -1
-      ? {
-          dayOfWeek: (peakIndex / 24) | 0,
-          hour: peakIndex % 24,
-          count: peakCount,
-        }
-      : null;
 
   return {
-    totalMessages: total,
-    users: state.users,
-    mediaTotals: state.mediaTotals,
-    activitySlots: slots,
-    peakSlot,
+    totalMessages,
+    users,
+    mediaTotals,
+    activitySlots,
+    peakSlot:
+      peakIndex === -1
+        ? null
+        : {
+            dayOfWeek: Math.floor(peakIndex / HOURS_PER_DAY),
+            hour: peakIndex % HOURS_PER_DAY,
+            count: peakCount,
+          },
   };
 }

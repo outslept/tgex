@@ -1,4 +1,6 @@
 import type {
+  MessageEntity,
+  MessageText,
   NormalizedMediaKind,
   TelegramChat,
   TelegramExport,
@@ -9,25 +11,44 @@ import type {
 } from "./types.ts";
 
 export interface ResolveOptions {
-  /** Include `left_chats` when resolving from a full export (default: `true`) */
+  /** Include `left_chats` when resolving from a full export (default: `true`). */
   includeLeftChats?: boolean | undefined;
 }
 
+/** Anything the resolvers and the analyzer accept. */
 export type ExportInput = TelegramExport | readonly TelegramChat[] | readonly TelegramMessage[];
 
+/**
+ * Shallow check that `data` looks like a single chat export (has a `messages` array).
+ * It does not validate the messages themselves.
+ */
 export function isSingleChatExport(data: unknown): data is TelegramChat {
   return (
-    typeof data === "object" && data !== null && Array.isArray((data as TelegramChat).messages)
+    typeof data === "object" && data !== null && "messages" in data && Array.isArray(data.messages)
   );
 }
 
+const FULL_EXPORT_KEYS = [
+  "chats",
+  "left_chats",
+  "personal_information",
+  "contacts",
+  "frequent_contacts",
+  "sessions",
+  "web_sessions",
+  "other_data",
+  "profile_pictures",
+  "stories",
+] as const satisfies readonly (keyof TelegramFullExport)[];
+
+/**
+ * Shallow check that `data` looks like a full account export: an object that is not a
+ * single chat and has at least one of the known top-level sections.
+ */
 export function isFullExport(data: unknown): data is TelegramFullExport {
-  return (
-    typeof data === "object" &&
-    data !== null &&
-    !Array.isArray((data as TelegramChat).messages) &&
-    ("chats" in data || "left_chats" in data || "personal_information" in data)
-  );
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return false;
+  if (isSingleChatExport(data)) return false;
+  return FULL_EXPORT_KEYS.some((key) => key in data);
 }
 
 export function isRegularMessage(message: TelegramMessage): message is TelegramRegularMessage {
@@ -38,112 +59,97 @@ export function isServiceMessage(message: TelegramMessage): message is TelegramS
   return message.type === "service";
 }
 
-export function resolveChats(exportData: TelegramExport, options?: ResolveOptions): TelegramChat[] {
-  if (isSingleChatExport(exportData)) {
-    return [exportData];
-  }
-
-  const includeLeft = options?.includeLeftChats ?? true;
-  const chats = exportData.chats?.list;
-  const leftChats = includeLeft ? exportData.left_chats?.list : undefined;
-
-  if (chats !== undefined && chats.length > 0) {
-    if (leftChats !== undefined && leftChats.length > 0) {
-      return chats.concat(leftChats);
-    }
-    return chats;
-  }
-  if (leftChats !== undefined && leftChats.length > 0) {
-    return leftChats;
-  }
-  return [];
+function isArrayInput(
+  input: ExportInput,
+): input is readonly TelegramChat[] | readonly TelegramMessage[] {
+  // `Array.isArray` alone does not narrow `readonly` arrays out of a union.
+  return Array.isArray(input);
 }
 
-function flattenChatMessages(chats: readonly TelegramChat[]): TelegramMessage[] {
-  const chatCount = chats.length;
-  if (chatCount === 0) return [];
-  if (chatCount === 1) {
-    const firstChat = chats[0];
-    return firstChat !== undefined ? firstChat.messages : [];
-  }
-
-  const result: TelegramMessage[] = [];
-  for (let i = 0; i < chatCount; i++) {
-    const chat = chats[i];
-    if (chat === undefined) continue;
-    const msgs = chat.messages;
-    for (let j = 0, len = msgs.length; j < len; j++) {
-      const msg = msgs[j];
-      if (msg !== undefined) {
-        result.push(msg);
-      }
-    }
-  }
-  return result;
-}
-
-export function resolveMessages(input: ExportInput, options?: ResolveOptions): TelegramMessage[] {
-  if (isSingleChatExport(input)) {
-    return input.messages;
-  }
-
-  if (Array.isArray(input)) {
-    const first = input[0];
-    if (first === undefined) return [];
-    if (!("messages" in first)) {
-      return input as TelegramMessage[];
-    }
-    return flattenChatMessages(input as readonly TelegramChat[]);
-  }
-
-  const chats = resolveChats(input as TelegramExport, options);
-  return flattenChatMessages(chats);
-}
-
-export function extractText(message: Pick<TelegramMessage, "text" | "text_entities">): string {
-  const text = message.text;
-  if (typeof text === "string") {
-    return text;
-  }
-  if (Array.isArray(text)) {
-    const len = text.length;
-    if (len === 0) return "";
-    if (len === 1) {
-      const first = text[0];
-      if (first === undefined) return "";
-      return typeof first === "string" ? first : first.text;
-    }
-    let out = "";
-    for (let i = 0; i < len; i++) {
-      const part = text[i];
-      if (part !== undefined) {
-        out += typeof part === "string" ? part : part.text;
-      }
-    }
-    return out;
-  }
-  const entities = message.text_entities;
-  if (Array.isArray(entities)) {
-    const len = entities.length;
-    if (len === 0) return "";
-    if (len === 1) {
-      const first = entities[0];
-      return first !== undefined ? first.text : "";
-    }
-    let out = "";
-    for (let i = 0; i < len; i++) {
-      const entity = entities[i];
-      if (entity !== undefined) {
-        out += entity.text;
-      }
-    }
-    return out;
-  }
-  return "";
+function isChatArray(
+  list: readonly TelegramChat[] | readonly TelegramMessage[],
+): list is readonly TelegramChat[] {
+  const first = list[0];
+  return first !== undefined && "messages" in first;
 }
 
 /**
- * Returns the normalized media kind (`"photo"` or `media_type`) for regular messages.
+ * Returns the chats contained in `exportData`.
+ *
+ * The result may be the export's own array, so treat it as read-only.
+ */
+export function resolveChats(
+  exportData: TelegramExport,
+  options?: ResolveOptions,
+): readonly TelegramChat[] {
+  if (isSingleChatExport(exportData)) {
+    return [exportData];
+  }
+  const chats = exportData.chats?.list ?? [];
+  const left = (options?.includeLeftChats ?? true) ? (exportData.left_chats?.list ?? []) : [];
+  if (left.length === 0) return chats;
+  if (chats.length === 0) return left;
+  return [...chats, ...left];
+}
+
+/**
+ * Returns the message arrays that make up `input`, without copying any message.
+ * The arrays are the input's own, so treat them as read-only.
+ */
+export function resolveMessageBatches(
+  input: ExportInput,
+  options?: ResolveOptions,
+): readonly (readonly TelegramMessage[])[] {
+  if (isSingleChatExport(input)) {
+    return [input.messages];
+  }
+  if (isArrayInput(input)) {
+    return isChatArray(input) ? input.map((chat) => chat.messages) : [input];
+  }
+  return resolveChats(input, options).map((chat) => chat.messages);
+}
+
+/**
+ * Returns all messages of `input` in one array (chats in export order, `left_chats` last).
+ *
+ * When `input` holds a single message array, that array itself is returned, so treat the
+ * result as read-only.
+ */
+export function resolveMessages(
+  input: ExportInput,
+  options?: ResolveOptions,
+): readonly TelegramMessage[] {
+  const batches = resolveMessageBatches(input, options);
+  return batches.length === 1 ? (batches[0] ?? []) : batches.flat();
+}
+
+function joinParts(parts: readonly (string | MessageEntity)[]): string {
+  let out = "";
+  for (const part of parts) {
+    out += typeof part === "string" ? part : part.text;
+  }
+  return out;
+}
+
+/**
+ * Returns the plain text of a message.
+ *
+ * Uses `text` (a string or a mixed array of strings and entities) and falls back to
+ * concatenating `text_entities` when `text` is absent.
+ */
+export function extractText(message: {
+  text?: MessageText | undefined;
+  text_entities?: readonly MessageEntity[] | undefined;
+}): string {
+  const { text, text_entities: entities } = message;
+  if (typeof text === "string") return text;
+  if (Array.isArray(text)) return joinParts(text);
+  return entities === undefined ? "" : joinParts(entities);
+}
+
+/**
+ * Returns the normalized media kind (`"photo"` or `media_type`) of a regular message.
+ * Service messages always give `undefined`.
  */
 export function getMediaKind(message: TelegramMessage): NormalizedMediaKind | undefined {
   if (message.type !== "message") return undefined;
@@ -151,31 +157,19 @@ export function getMediaKind(message: TelegramMessage): NormalizedMediaKind | un
   return message.media_type;
 }
 
-const CHAR_SPACE = 32;
-const CHAR_HASH = 35; // '#'
-const CHAR_OPEN_PAREN = 40; // '('
-const CHAR_MINUS = 45; // '-'
-const CHAR_0 = 48; // '0'
-const CHAR_9 = 57; // '9'
-const CHAR_UPPER_F = 70; // 'F'
-const CHAR_UNDERSCORE = 95; // '_'
-const CHAR_LOWER_A = 97; // 'a'
-const CHAR_LOWER_Z = 122; // 'z'
+declare const exportedMediaPath: unique symbol;
+
+/** A media path that points to a file that is present in the export. */
+export type ExportedMediaPath = string & { readonly [exportedMediaPath]: true };
+
+const PLACEHOLDER_PREFIX = "(File ";
 
 /**
- * Checks if a media path points to an exported file rather than Telegram's
- * `(File exceeds maximum size...)` or `(File not included...)` placeholder string.
+ * `true` if `path` points to an exported file rather than being empty or one of Telegram's
+ * `(File exceeds maximum size...)` / `(File not included...)` placeholder strings.
  */
-export function isMediaPathExported(path: string | undefined): path is string {
-  if (!path || path.length === 0) return false;
-  if (
-    path.charCodeAt(0) === CHAR_OPEN_PAREN &&
-    path.charCodeAt(1) === CHAR_UPPER_F &&
-    path.startsWith("(File ")
-  ) {
-    return false;
-  }
-  return true;
+export function isMediaPathExported(path: string | undefined): path is ExportedMediaPath {
+  return path !== undefined && path !== "" && !path.startsWith(PLACEHOLDER_PREFIX);
 }
 
 export interface ParsedPeerId {
@@ -184,51 +178,19 @@ export interface ParsedPeerId {
   raw: string;
 }
 
+const PEER_ID_PATTERN = /^\s*([A-Za-z_]+) *#?(-?\d+)\s*$/;
+
+/**
+ * Splits a peer id such as `user123456` or `channel-100123` into its type and numeric id.
+ * Anything that does not match gives `{ type: "unknown", id: raw, raw }`.
+ * The id stays a string so that large ids never lose precision.
+ */
 export function parsePeerId(rawPeerId: string): ParsedPeerId {
-  const len = rawPeerId.length;
-  let start = 0;
-  let end = len;
-
-  while (start < end && rawPeerId.charCodeAt(start) <= CHAR_SPACE) start++;
-  while (end > start && rawPeerId.charCodeAt(end - 1) <= CHAR_SPACE) end--;
-
-  let i = start;
-  while (i < end) {
-    const c = rawPeerId.charCodeAt(i);
-    const lower = c | 32;
-    if ((lower >= CHAR_LOWER_A && lower <= CHAR_LOWER_Z) || c === CHAR_UNDERSCORE) {
-      i++;
-    } else {
-      break;
-    }
-  }
-
-  const typeEnd = i;
-  if (typeEnd === start) {
+  const match = PEER_ID_PATTERN.exec(rawPeerId);
+  const type = match?.[1];
+  const id = match?.[2];
+  if (type === undefined || id === undefined) {
     return { type: "unknown", id: rawPeerId, raw: rawPeerId };
   }
-
-  while (i < end && rawPeerId.charCodeAt(i) === CHAR_SPACE) i++;
-  if (i < end && rawPeerId.charCodeAt(i) === CHAR_HASH) i++;
-
-  const idStart = i;
-  if (i < end && rawPeerId.charCodeAt(i) === CHAR_MINUS) i++;
-
-  if (i >= end) {
-    return { type: "unknown", id: rawPeerId, raw: rawPeerId };
-  }
-
-  while (i < end) {
-    const c = rawPeerId.charCodeAt(i);
-    if (c < CHAR_0 || c > CHAR_9) {
-      return { type: "unknown", id: rawPeerId, raw: rawPeerId };
-    }
-    i++;
-  }
-
-  return {
-    type: rawPeerId.slice(start, typeEnd),
-    id: rawPeerId.slice(idStart, end),
-    raw: rawPeerId,
-  };
+  return { type, id, raw: rawPeerId };
 }
